@@ -2,15 +2,27 @@ open Core
 open Wassail
 open Utils
 
+let host_callback_mode =
+  Command.Arg_type.create (function
+      | "none" -> Call_graph.NoCallbacks
+      | "exports" -> Call_graph.ExportedFunctions
+      | _ -> failwith "unknown host callback mode, expected none or exports")
+
+let host_callback_flag =
+  Command.Param.flag ~aliases:["--host-callbacks"] "-host-callbacks"
+    (Command.Param.optional_with_default Call_graph.NoCallbacks host_callback_mode)
+    ~doc:"MODE Model callbacks from each import to all function exports (none or exports, default none)"
+
 let callgraph =
   Command.basic
     ~summary:"Generate the call graph for the module from file [in], outputs as DOT to file [out]"
     Command.Let_syntax.(
       let%map_open file_in = anon ("in" %: string)
+      and host_callbacks = host_callback_flag
       and file_out = anon ("out" %: string) in
       fun () ->
         let wasm_mod = Wasm_module.of_file file_in in
-        let cg = Call_graph.make wasm_mod in
+        let cg = Call_graph.make ~host_callbacks wasm_mod in
         let contains_table_import = Option.is_some (
             List.find wasm_mod.imports ~f:(fun import -> match import.idesc with
                 | TableImport _ -> true
@@ -24,10 +36,11 @@ let callgraph_adjlist =
     ~summary:"Generate the call graph for the module from file [in], outputs in a textual representation to file [out]"
     Command.Let_syntax.(
       let%map_open file_in = anon ("in" %: string)
+      and host_callbacks = host_callback_flag
       and file_out = anon ("out" %: string) in
       fun() ->
         let wasm_mod = Wasm_module.of_file file_in in
-        let cg = Call_graph.make wasm_mod in
+        let cg = Call_graph.make ~host_callbacks wasm_mod in
         output_to_file file_out (Call_graph.to_adjlist cg))
 
 let reduced_callgraph =

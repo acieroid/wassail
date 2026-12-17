@@ -4,9 +4,12 @@ open Helpers
 (** An edge of the call graph *)
 module Edge = struct
   module T = struct
+    type kind = Indirect | Direct | HostCallback
+    [@@deriving sexp, compare, equal]
+
     type t = {
       target: Int32.t; (* its target *)
-      direct: bool; (* whether the call is direct or indirect *)
+      kind: kind;
     }
     [@@deriving sexp, compare, equal]
   end
@@ -60,14 +63,18 @@ let indirect_call_targets (wasm_mod : Wasm_module.t) (typ : Int32.t) : Int32.t l
     (* These are all the functions with a valid type *)
    List.filter funs ~f:(fun idx -> Stdlib.(ftype = (Wasm_module.get_func_type wasm_mod( idx))))
 
+type host_callbacks =
+  | NoCallbacks (* no callback from the host is modeled (default behavior but unsound) *)
+  | ExportedFunctions (* assumes the host can call any exported function from any imported function *)
+
 (** Builds a call graph for a module *)
-let make (wasm_mod : Wasm_module.t) : t =
+let make ?(host_callbacks = NoCallbacks) (wasm_mod : Wasm_module.t) : t =
   let find_targets = indirect_call_targets in
   (* Nodes of the call graph, i.e., all functions (imported and defined functions) *)
   let nodes = Int32Set.of_list (List.init ((List.length wasm_mod.imported_funcs) + (List.length wasm_mod.funcs)) ~f:(fun i -> Int32.of_int_exn i)) in
   let rec collect_calls (f : Int32.t) (instr : 'a Instr.t) (edges : Edge.Set.t Int32Map.t) : Edge.Set.t Int32Map.t = match instr with
     | Call { instr = CallDirect (_, _, f'); _ } ->
-      let edge : Edge.t = { target = f'; direct = true } in
+      let edge : Edge.t = { target = f'; kind = Direct } in
       Int32Map.update edges f ~f:(function
           | None -> Edge.Set.singleton edge
           | Some fs -> Edge.Set.add fs edge)
@@ -75,7 +82,7 @@ let make (wasm_mod : Wasm_module.t) : t =
       List.fold_left (find_targets wasm_mod typ)
         ~init:edges
         ~f:(fun edges f' ->
-            let edge : Edge.t = { target = f'; direct = false } in
+            let edge : Edge.t = { target = f'; kind = Indirect } in
             Int32Map.update edges f ~f:(function
                 | None -> Edge.Set.singleton edge
                 | Some fs -> Edge.Set.add fs edge))
@@ -93,6 +100,19 @@ let make (wasm_mod : Wasm_module.t) : t =
           List.fold_left f.code.body
             ~init:edges
             ~f:(fun edges i -> collect_calls f.idx i edges)) in
+  let edges = match host_callbacks with
+    | NoCallbacks -> edges
+    | ExportedFunctions ->
+      (* These are all the exported functions, they are the targets for each import *)
+      let targets = List.map wasm_mod.exported_funcs ~f:(fun desc ->
+          Edge.{ target = desc.idx; kind = HostCallback })
+        |> Edge.Set.of_list in
+      if Edge.Set.is_empty targets
+      then edges (* no targets, nothing to add problem *)
+      else
+        (* Add the targets for each imported function, basically doing the cartesian product from imports to exports *)
+        List.fold wasm_mod.imported_funcs ~init:edges ~f:(fun edges desc ->
+            Int32Map.add_exn edges ~key:desc.idx ~data:targets) in
   { nodes; edges }
 
 (** Convert call graph to its dot representation *)
@@ -104,16 +124,22 @@ let to_dot (cg : t) : string =
     (String.concat ~sep:"\n" (List.concat_map (Int32Map.to_alist cg.edges)
                                 ~f:(fun (src, dsts) ->
                                     List.map (Edge.Set.to_list dsts) ~f:(fun dst ->
-                                        let extra = if dst.direct then "" else "[style=dashed]" in
+                                        let extra = match dst.kind with
+                                          | Direct -> ""
+                                          | Indirect -> "[style=dashed]"
+                                          | HostCallback -> "[style=dotted,color=blue]" in
                                         Printf.sprintf "node%s -> node%s %s;\n" (Int32.to_string src) (Int32.to_string dst.target) extra))))
 
 (** Convert call graph to an adjacency list to be printed or saved to a file *)
 let to_adjlist (cg : t) : string =
   let buf = Buffer.create 16 in
   Int32Map.iteri cg.edges ~f:(fun ~key:node ~data:edges ->
-      Edge.Set.iter edges ~f:(function { target ; direct } ->
-          let direct_str = if direct then "d" else "i" in
-          Buffer.add_string buf (Printf.sprintf "%s %s %s\n"  (Int32.to_string node) (Int32.to_string target) direct_str)));
+      Edge.Set.iter edges ~f:(function { target ; kind } ->
+          let tag = match kind with
+            | Direct -> "d"
+            | Indirect -> "i"
+            | HostCallback -> "h" in
+          Buffer.add_string buf (Printf.sprintf "%s %s %s\n"  (Int32.to_string node) (Int32.to_string target) tag)));
   Buffer.contents buf
 
 (** Keeps only nodes reachable from the given root set *)
@@ -128,26 +154,14 @@ let keep_reachable (cg : t) (from : Int32Set.t) : t =
         (* Skip this one, we already visited it *)
         loop new_cg
       else
-        (* Get all the directly reachable nodes *)
-      let directly_reachable_nodes = match Int32Map.find cg.edges node with
-        | None -> Int32Set.empty
-        | Some edges -> Edge.Set.to_nodes edges in
-      (* Enqueue all of them *)
-      Int32Set.iter directly_reachable_nodes ~f:(Queue.enqueue q);
-      (* Compute the new edges *)
-      let edges_to_add : Edge.Set.t =
-        directly_reachable_nodes
-        |> Int32Set.to_list
-        |> List.map ~f:(fun target -> find_edge_exn cg node target)
-        |> Edge.Set.of_list in
-      let old_edges : Edge.Set.t = match Int32Map.find cg.edges node with
-        | Some edges -> edges
-        | None -> Edge.Set.empty in
-      (* and recurse with the nodes added to the CG *)
-      loop {
-        nodes = Int32Set.add new_cg.nodes node;
-        edges = Int32Map.add_exn new_cg.edges ~key:node ~data:(Edge.Set.union old_edges edges_to_add)
-      } in
+        (* Keep all outgoing edges, including distinct kinds for one target. *)
+        let outgoing = Option.value (Int32Map.find cg.edges node) ~default:Edge.Set.empty in
+        Edge.Set.iter outgoing ~f:(fun edge -> Queue.enqueue q edge.target);
+        (* Recurse with the nodes added to the CG *)
+        loop {
+          nodes = Int32Set.add new_cg.nodes node;
+          edges = Int32Map.add_exn new_cg.edges ~key:node ~data:outgoing
+        } in
   loop { nodes = Int32Set.empty; edges = Int32Map.empty }
 
 (** Remove nodes that are imported functions. Also removes all edges to these nodes *)
@@ -161,7 +175,7 @@ let remove_imports (cg : t) (nimports : Int32.t) : t =
         else
           Some dsts'
       else
-        (* drop all edges from imports (but there shouldn't be any in practice *)
+        (* drop all edges from imports *)
         None
     ) in
   { nodes; edges }
@@ -222,3 +236,19 @@ let scc_topological (cg : t) : (Int32.t list) list =
 (** Provides a analysis schedule from a call graph, as SCCs in their reverse topological order *)
 let analysis_schedule (cg : t) (nimports : Int32.t) : (Int32.t list) list =
   List.rev (scc_topological (remove_imports cg nimports))
+
+module Test = struct
+  let%test_unit "host callbacks are modeled only when option is enabled" =
+    let m = Wasm_module.of_string {|(module
+    (import "host" "f" (func))
+    (func (export "main") call 0)
+    (func (export "g") (param i32) call 3)
+    (func))|} in
+    let roots = Int32Set.singleton 1l in
+    let reachable cg = Int32Set.to_list (keep_reachable cg roots).nodes in
+    let cg_without_host_callbacks = make m in
+    [%test_result: Int32.t list] (reachable cg_without_host_callbacks) ~expect:[0l; 1l];
+    let cg_with_host_callbacks = make ~host_callbacks:ExportedFunctions m in
+    [%test_result: Int32.t list] (reachable cg_with_host_callbacks) ~expect:[0l; 1l; 2l; 3l];
+    [%test_result: string] (to_adjlist cg_with_host_callbacks) ~expect:"0 1 h\n0 2 h\n1 0 d\n2 3 d\n";
+end
