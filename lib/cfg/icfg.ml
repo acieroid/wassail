@@ -10,7 +10,7 @@ module ICFG = struct
       type t = {
         source_block : Cfg.BlockIdx.t;
         source_fidx : Int32.t;
-        direct: bool;
+        kind: Call_graph.Edge.kind;
       }
       [@@deriving sexp, compare, equal]
     end
@@ -73,12 +73,12 @@ module ICFG = struct
       | Some fs -> Edge.Set.add fs edge in
     let rec collect_calls (instr : 'a Instr.t) : unit = match instr with
       | Call { instr = CallDirect (_, _, callee); _ } ->
-        let edge : Edge.t = { target = callee; direct = true } in
+        let edge : Edge.t = { target = callee; kind = Direct } in
         calls := Int32Map.update !calls (Instr.label instr) ~f:(add_edge edge)
       | Call { instr = CallIndirect (_, _, _, typ); _ } ->
         let edges =
           List.map (find_targets wasm_mod typ) ~f:(fun target ->
-              Edge.{ target; direct = false })
+              Edge.{ target; kind = Indirect })
           |> Edge.Set.of_list in
         calls := Instr.Label.Map.set !calls ~key:(Instr.label instr) ~data:edges
       | Control { instr = Block (_, _, instrs); _ }
@@ -116,7 +116,7 @@ module ICFG = struct
                               |> List.map ~f:(fun edge -> (edge.target, ReverseEdge.{
                                   source_fidx;
                                   source_block;
-                                  direct = edge.direct
+                                  kind = edge.kind;
                                 })))
                           |> Int32Map.of_alist_multi
                           |> Int32Map.map ~f:ReverseEdge.Set.of_list in
@@ -386,7 +386,7 @@ module Test = struct
       0l
       (Instr.Label.Map.of_alist_exn [
           (Instr.Label.{ section = Function 0l; id = 1; },
-           (Edge.Set.of_list [{ target = 1l; direct = true }]))])
+           (Edge.Set.of_list [{ target = 1l; kind = Direct }]))])
 
   let%test_unit "ICFG can be rendered with an indirect call without a target" =
     let module_ = Wasm_module.of_string "(module
@@ -475,8 +475,8 @@ module Test = struct
     drop))"
       1l
       (Instr.Label.Map.of_alist_exn [
-          (Instr.Label.{ section = Function 1l; id = 0; }, Edge.Set.of_list [{ target = 0l; direct = true }]);
-          (Instr.Label.{ section = Function 1l; id = 32; }, Edge.Set.of_list [{ target = 0l; direct = true }])])
+          (Instr.Label.{ section = Function 1l; id = 0; }, Edge.Set.of_list [{ target = 0l; kind = Direct }]);
+          (Instr.Label.{ section = Function 1l; id = 32; }, Edge.Set.of_list [{ target = 0l; kind = Direct }])])
 
   type 'a tree =
     | Leaf of 'a
