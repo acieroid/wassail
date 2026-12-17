@@ -103,15 +103,16 @@ let make ?(host_callbacks = NoCallbacks) (wasm_mod : Wasm_module.t) : t =
   let edges = match host_callbacks with
     | NoCallbacks -> edges
     | ExportedFunctions ->
-      (* TODO: properly understand this *)
-      (* Imports have no bodies. Share one set across them, deduplicating
-         export aliases by function index and retaining re-exported imports. *)
+      (* These are all the exported functions, they are the targets for each import *)
       let targets = List.map wasm_mod.exported_funcs ~f:(fun desc ->
           Edge.{ target = desc.idx; kind = HostCallback })
         |> Edge.Set.of_list in
-      if Edge.Set.is_empty targets then edges
-      else List.fold wasm_mod.imported_funcs ~init:edges ~f:(fun edges desc ->
-          Int32Map.add_exn edges ~key:desc.idx ~data:targets) in
+      if Edge.Set.is_empty targets
+      then edges (* no targets, nothing to add problem *)
+      else
+        (* Add the targets for each imported function, basically doing the cartesian product from imports to exports *)
+        List.fold wasm_mod.imported_funcs ~init:edges ~f:(fun edges desc ->
+            Int32Map.add_exn edges ~key:desc.idx ~data:targets) in
   { nodes; edges }
 
 (** Convert call graph to its dot representation *)
